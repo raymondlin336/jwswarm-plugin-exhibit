@@ -30,6 +30,7 @@ def _load_module():
 
 
 MOD = _load_module()
+STORE = MOD._store  # store.py, the copy the tool uses: tests read and write stored exhibits through it
 # Pages made with the presets before 0.4.1: exhibits made from them must keep working.
 LEGACY_PRESETS = Path(__file__).resolve().parent / "fixtures" / "legacy-presets"
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -95,6 +96,21 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertIn("<li>Sunscreen</li>", page)
         self.assertEqual(page.count("<!doctype html>"), 1)  # the stored page isn't wrapped twice
 
+    def test_store_backends_have_the_same_functions(self):
+        # store.py switches between the local files and the database API: both must offer the same functions,
+        # with the same parameters, so the tool and the rail work with either.
+        import inspect
+        backends = {name: STORE.load_backend(name) for name in ("local", "remote")}
+        for name, backend in backends.items():
+            public = {n for n, f in vars(backend).items() if inspect.isfunction(f) and not n.startswith("_")}
+            self.assertEqual(public, set(STORE.FUNCTIONS), name)
+        for function in STORE.FUNCTIONS:
+            self.assertEqual(inspect.signature(getattr(backends["local"], function)),
+                             inspect.signature(getattr(backends["remote"], function)), function)
+        self.assertEqual(STORE.BACKEND, "local")
+        with self.assertRaises(NotImplementedError):
+            backends["remote"].load_gallery()
+
     def test_gallery_pictures_are_made_once_and_kept(self):
         # 0.4.3: the gallery ran every exhibit as two live pages (266 for 133 exhibits): slow to load and scroll.
         # Each version is pictured once, light and dark, kept, and made again when its saved data changes.
@@ -108,23 +124,24 @@ class ExhibitToolTests(unittest.TestCase):
         if MOD._pdf_browser() is None:
             return
         light, dark = MOD._gallery_picture(xid, 1), MOD._gallery_picture(xid, 1, dark=True)
-        self.assertTrue(light.read_bytes().startswith(b"\x89PNG") and dark.read_bytes().startswith(b"\x89PNG"))
-        self.assertNotEqual(light.read_bytes(), dark.read_bytes())
+        self.assertTrue(light["png"].startswith(b"\x89PNG") and dark["png"].startswith(b"\x89PNG"))
+        self.assertNotEqual(light["png"], dark["png"])
         with mock.patch.object(MOD.subprocess, "run", side_effect=AssertionError("made again")):
             self.assertEqual(MOD._gallery_picture(xid, 1), light)  # kept
             with _NO_PROXY.open(f"{base}thumb/{xid}/1", timeout=5) as served:
                 self.assertEqual(served.headers.get("Content-Type"), "image/png")
                 self.assertTrue(served.read().startswith(b"\x89PNG"))
-        os.utime(light, (light.stat().st_mtime - 60,) * 2)  # made a minute before the data changes
+        time.sleep(0.05)  # the data changes after the picture was made
         MOD._apply_data_op(xid, {"op": "set", "key": "rent", "value": 1600})
-        self.assertFalse(MOD._picture_fresh(light))  # saved data changed
+        self.assertFalse(MOD._picture_fresh(xid, light))  # saved data changed
         # 2026-11-30: an out-of-date picture is shown at once and made again behind it (a gallery was blank,
         # then filled in at a few pictures a second, after every plugin update).
         self.assertEqual(MOD._gallery_picture(xid, 1), light)
         deadline = time.monotonic() + 30
-        while not MOD._picture_fresh(light) and time.monotonic() < deadline:
+        remade = lambda: STORE.load_exhibit_thumbnail(xid, 1, False)
+        while not MOD._picture_fresh(xid, remade()) and time.monotonic() < deadline:
             time.sleep(0.1)
-        self.assertTrue(MOD._picture_fresh(light))
+        self.assertTrue(MOD._picture_fresh(xid, remade()))
 
     def test_fixes_go_through_edits_even_for_a_page_sent_as_a_file(self):
         # 2026-11-26: agents that sent a long page as an html_file fixed it by rewriting the file whole each time
@@ -305,7 +322,7 @@ class ExhibitToolTests(unittest.TestCase):
         # No format to keep any more: an old deck's next version can be any page, and it opens in Slides.
         made_before = meta(deck)
         made_before.pop("view", None)
-        MOD._atomic_write(MOD._exhibit_dir(deck["exhibit_id"]) / "meta.json", json.dumps(made_before))
+        STORE.save_meta(made_before)
         edited = self.show(exhibit_id=deck["exhibit_id"], html="<h1>Q3</h1><h2>One</h2><p>a</p>")
         self.assertTrue(edited["success"], edited)
         self.assertEqual((edited["view"], meta(deck)["view"]), ("slides", "slides"))
@@ -414,7 +431,7 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertEqual(result["version"], 1)
         self.assertFalse(result["opened"])
         self.assertTrue(result["exhibit_id"].startswith("test-exhibit-"))
-        saved = Path(self.tmp.name, "exhibits", result["exhibit_id"], "v1.html").read_text(encoding="utf-8")
+        saved = STORE.load_exhibit_html(result["exhibit_id"], 1)
         self.assertIn("<!doctype html>", saved)
         self.assertIn("<p>Hello</p>", saved)
 
@@ -428,7 +445,7 @@ class ExhibitToolTests(unittest.TestCase):
     def test_full_documents_are_kept_as_is(self):
         doc = "<!DOCTYPE html><html><head></head><body>x</body></html>"
         result = self.show(html=doc)
-        saved = Path(self.tmp.name, "exhibits", result["exhibit_id"], "v1.html").read_text(encoding="utf-8")
+        saved = STORE.load_exhibit_html(result["exhibit_id"], 1)
         self.assertEqual(saved, doc)
 
     def test_bad_inputs_return_error_codes(self):
@@ -505,10 +522,10 @@ class ExhibitToolTests(unittest.TestCase):
         page = Path(self.tmp.name, "deck.html")
         page.write_text("<!doctype html><html><body>From a file</body></html>", encoding="utf-8")
         result = self.show(html=None, html_file=str(page))
-        saved = Path(self.tmp.name, "exhibits", result["exhibit_id"], "v1.html").read_text(encoding="utf-8")
+        saved = STORE.load_exhibit_html(result["exhibit_id"], 1)
         self.assertIn("From a file", saved)
         both = self.show(html="<p>inline wins</p>", html_file=str(page))
-        self.assertIn("inline wins", Path(self.tmp.name, "exhibits", both["exhibit_id"], "v1.html").read_text(encoding="utf-8"))
+        self.assertIn("inline wins", STORE.load_exhibit_html(both["exhibit_id"], 1))
 
     def test_html_file_errors_say_what_to_do(self):
         def code(**extra):
@@ -576,7 +593,7 @@ class ExhibitToolTests(unittest.TestCase):
 <tr data-id="a2"><td><input type="checkbox"></td><td>Book</td><td>Ben</td><td>12 Nov</td></tr></tbody></table>
 <p>Costs $5 * 2 [not a link] and 50_000.</p></article></body></html>"""
         doc = self.show(title="Notes", html=page)
-        MOD._exhibit_dir(doc["exhibit_id"]).joinpath("data.json").write_text('{"done": ["a1"]}', encoding="utf-8")
+        STORE.save_new_data(doc["exhibit_id"], "set", "done", ["a1"])
         md = MOD._export_markdown(doc["exhibit_id"], None)[1]
         for expected in ("*Brief*\n\n# Launch", "**For** Steering · **Date** Nov", "**At risk**",
                          "- **78%** Done (+12 pts)\n- **3** Blockers", "**To:** All staff  \n**Subject:** Rota",
@@ -1138,7 +1155,7 @@ class ExhibitToolTests(unittest.TestCase):
         asyncio.run(self.tool.invoke(edit, session=session("child_9", parent="web_b2")))
         self.show(exhibit_id=exhibit_id, html="<p>3</p>")  # no session: nothing recorded
 
-        meta = json.loads(Path(self.tmp.name, "exhibits", exhibit_id, "meta.json").read_text(encoding="utf-8"))
+        meta = STORE.load_meta(exhibit_id)
         self.assertEqual(meta["session_id"], "web_a1")
         self.assertEqual([v.get("session_id") for v in meta["versions"]], ["web_a1", "web_b2", None])
         read = self.call(action="read", exhibit_id=exhibit_id)
@@ -1152,14 +1169,10 @@ class ExhibitToolTests(unittest.TestCase):
     def test_old_duplicate_codes_resolve_to_the_most_recent(self):
         older = self.show(title="Older")["exhibit_id"]
         code = older.rsplit("-", 1)[-1]
-        root = Path(os.environ["EXHIBIT_HOME"], "exhibits")
-        newer = root / f"newer-{code}"  # made before 0.2.2, when codes could repeat
-        newer.mkdir()
-        meta = json.loads((root / older / "meta.json").read_text(encoding="utf-8"))
-        (newer / "v1.html").write_text("<p>new</p>", encoding="utf-8")
-        (newer / "meta.json").write_text(json.dumps({**meta, "id": newer.name, "title": "Newer"}), encoding="utf-8")
-        os.utime(root / older / "meta.json", (1, 1))
-        self.assertEqual(self.call(action="read", exhibit_id="#" + code)["exhibit_id"], newer.name)
+        newer = f"newer-{code}"  # made before 0.2.2, when codes could repeat; its record is changed last
+        STORE.save_new_exhibit_html(newer, 1, "<p>new</p>", {})
+        STORE.save_meta({**STORE.load_meta(older), "id": newer, "title": "Newer"})
+        self.assertEqual(self.call(action="read", exhibit_id="#" + code)["exhibit_id"], newer)
 
     def test_gallery_updates_in_place_after_rename_or_delete(self):
         exhibit = self.show()
@@ -1264,10 +1277,10 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertEqual(delete({"confirm": True}, {"Origin": "null"})[0], 403)
         self.assertEqual(delete({})[0], 400)  # no confirm, nothing deleted
         self.assertEqual(delete({"confirm": "yes"})[0], 400)
-        self.assertTrue(Path(self.tmp.name, "exhibits", gone["exhibit_id"]).is_dir())
+        self.assertTrue(STORE.exists(gone["exhibit_id"]))
         status, _, text = delete({"confirm": True})
         self.assertEqual((status, json.loads(text)["tabs"]), (200, [keep["exhibit_id"]]))
-        self.assertFalse(Path(self.tmp.name, "exhibits", gone["exhibit_id"]).exists())
+        self.assertFalse(STORE.exists(gone["exhibit_id"]))
         self.assertEqual(delete({"confirm": True})[0], 404)
 
     def test_more_actions_buttons(self):
@@ -1795,12 +1808,11 @@ class ExhibitToolTests(unittest.TestCase):
         # every read when a layout failed. read takes any kept outline (an earlier build's too), and a failed
         # layout is kept as such.
         xid = self.show(html="<h2>A</h2><p>x</p>")["exhibit_id"]
-        folder = MOD._exhibit_dir(xid)
-        (folder / "outline-v1.json").write_text(json.dumps({"build": "old", "outline": {"slides": [{"slide": 1, "title": "A"}]}}))
+        STORE.save_new_exhibit_outline(xid, 1, {"build": "old", "outline": {"slides": [{"slide": 1, "title": "A"}]}})
         os.environ.pop("EXHIBIT_NO_RENDER_CHECK", None)
         with mock.patch.object(MOD, "_headless_dom", side_effect=AssertionError("laid out again")):
             self.assertEqual(self.call(action="read", exhibit_id=xid)["slides"], [{"slide": 1, "title": "A"}])
-            (folder / "outline-v1.json").write_text(json.dumps({"build": "old", "outline": None}))
+            STORE.save_new_exhibit_outline(xid, 1, {"build": "old", "outline": None})
             self.assertNotIn("slides", self.call(action="read", exhibit_id=xid))
         # show lays a new version out for the build and look it runs with.
         self.assertIn("_page_version", MOD._outline.__code__.co_names)
@@ -1830,7 +1842,7 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertIn('", " + where.kind + " " + where.n', TOOL_FILE.read_text(encoding="utf-8"))  # referenceFor in the viewer
         read = self.call(action="read", exhibit_id=shown["exhibit_id"])
         self.assertEqual((read["slides"], read["pages"]), (slides, pages))
-        self.assertTrue((MOD._exhibit_dir(shown["exhibit_id"]) / "outline-v1.json").is_file())
+        self.assertIsNotNone(STORE.load_exhibit_outline(shown["exhibit_id"], 1))
 
     def test_the_pages_own_drawings_are_items_too(self):
         # 0.4.3: only kit charts and diagrams had the item rail, so a map, a simulation or a chart drawn by hand
@@ -1877,7 +1889,8 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertIn(f"call show with exhibit_id {first['exhibit_id']} and edits", message)
         meta = MOD._load_meta(first["exhibit_id"])
         self.assertEqual((len(meta["versions"]), meta["title"]), (1, "Test exhibit"))
-        self.assertFalse((MOD._exhibit_dir(first["exhibit_id"]) / "v2.html").exists())
+        with self.assertRaises(OSError):  # the refused version's page isn't kept
+            STORE.load_exhibit_html(first["exhibit_id"], 2)
         # Navigation the page builds for itself: a sticky bar, or a menu of in-page links.
         sections = "".join(f'<h2 id="s{i}">Part {i}</h2><p>Text.</p>' for i in range(1, 4))
         self.assertIn("Navigation built into the page",
@@ -1929,13 +1942,11 @@ class ExhibitToolTests(unittest.TestCase):
         exhibit = self.show(html='<pre class="exhibit-diagram">flowchart LR\n A-->B</pre>')
         neo = _http(exhibit["url"])[2]
         self.assertIn(f"?b={MOD._BUILD}-neo", neo)
-        MOD._atomic_write(MOD._ui_path(), json.dumps({"diagram_look": "classic"}))
+        os.environ["EXHIBIT_DIAGRAM_LOOK"] = "classic"
         try:
             classic = _http(exhibit["url"])[2]
             self.assertIn(f"?b={MOD._BUILD}-classic", classic)  # cached pages get a new address, so the switch shows
             self.assertIn('LOOK = "classic", LAYOUT = "dagre"', MOD._diagram_kit_script())
-            os.environ["EXHIBIT_DIAGRAM_LOOK"] = "neo"  # the environment variable wins
-            self.assertIn('LOOK = "neo", LAYOUT = "elk"', MOD._diagram_kit_script())
         finally:
             os.environ.pop("EXHIBIT_DIAGRAM_LOOK", None)
 
@@ -1970,7 +1981,7 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertEqual(json.loads(put({"op": "pin", "id": ids[1], "pinned": False})[2])["pins"], [ids[0]])
         self.call(action="delete", exhibit_id=ids[0], confirm=True)
         self.assertEqual(MOD._load_pins(), [])
-        self.assertNotIn(ids[0], json.dumps(MOD._load_ui()))
+        self.assertNotIn(ids[0], json.dumps(STORE.load_gallery()))
         self.assertEqual(put({"op": "pin", "id": "../x", "pinned": True})[0], 400)
         self.assertEqual(put({"op": "pin", "id": ids[0], "pinned": True})[0], 404)  # deleted
 

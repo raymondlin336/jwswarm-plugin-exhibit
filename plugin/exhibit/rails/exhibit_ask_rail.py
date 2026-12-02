@@ -39,9 +39,11 @@ whether to ask, and there is no routing yet: the user always picks.
 from __future__ import annotations
 
 import ast
+import hashlib
+import importlib.util
 import json
-import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -73,7 +75,6 @@ _WRITE_FILE_TOOL = "write_file"
 _SKILL_NAME = "exhibit"
 _SCRIPT_RE = re.compile(r"<script\b", re.IGNORECASE)
 _MAX_SCAN_BYTES = 5_000_000
-_EXHIBIT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _STATE_KEY = "exhibit_ask_gate"
 _MENTION_RE = re.compile(r"\bexhibits?\b|展品", re.IGNORECASE)
 _CJK_RE = re.compile(r"[㐀-鿿]")
@@ -374,55 +375,60 @@ _CODE_RE = re.compile(r"^#?([0-9a-f]{6})$")
 _CODE_IN_TEXT_RE = re.compile(r"#([0-9a-f]{6})\b")
 
 
-def _home() -> Path:
-    return Path(os.environ.get("EXHIBIT_HOME") or (Path.home() / ".exhibit"))
+_STORE_FILES = [Path(__file__).resolve().parent.parent / "store" / name for name in ("store.py", "store_local.py", "store_remote.py")]
 
 
-def _exhibit_folder(value: Any) -> Path | None:
-    """The folder of an exhibit given its id, short code ("8737fc"/"#8737fc") or a reference."""
+def _store():
+    """store.py, where the exhibits are read: the same copy the tool loads (see _load_store in
+    exhibit_tool.py), loaded by path the first time it's needed."""
+    name = "_exhibit_store_" + hashlib.sha256(b"".join(f.read_bytes() for f in _STORE_FILES)).hexdigest()[:12]
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, _STORE_FILES[0])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return module
+
+
+def _exhibit_meta(value: Any) -> dict[str, Any] | None:
+    """The record of an exhibit (with its versions) given its id, short code ("8737fc"/"#8737fc") or a
+    reference, or None if there's no such exhibit."""
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip()
-    root = _home() / "exhibits"
-    if _EXHIBIT_ID_RE.match(text) and (root / text / "meta.json").is_file():
-        return root / text
-    match = _CODE_RE.match(text) or _CODE_IN_TEXT_RE.search(text)
-    if not match or not root.is_dir():
-        return None
-    # Codes are unique since 0.2.2; for older duplicates, take the most recently changed, like the tool does.
-    found = [f for f in root.glob(f"*-{match.group(1).lower()}") if (f / "meta.json").is_file()]
-    return max(found, key=lambda f: (f / "meta.json").stat().st_mtime) if found else None
-
-
-def _load_json(file: Path) -> Any:
+    store, text = _store(), value.strip()
+    exhibit_id = text if store.exists(text) else None
+    if exhibit_id is None:
+        match = _CODE_RE.match(text) or _CODE_IN_TEXT_RE.search(text)
+        # Codes are unique since 0.2.2; for older duplicates, take the most recently changed, like the tool does.
+        found = store.ids_with_code(match.group(1)) if match else []
+        exhibit_id = found[0] if found else None
     try:
-        return json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return store.load_meta(exhibit_id) if exhibit_id else None
+    except store.ToolFailure:
         return None
 
 
 def _is_latest_version(exhibit_id: Any, path: str) -> bool:
     """Whether a saved page file is, unchanged, the latest version of the exhibit (whitespace at the ends aside)."""
-    folder = _exhibit_folder(exhibit_id)
-    meta = _load_json(folder / "meta.json") if folder else None
-    count = len(meta.get("versions") or []) if isinstance(meta, dict) else 0
+    meta = _exhibit_meta(exhibit_id)
+    count = len(meta.get("versions") or []) if meta else 0
     if not count:
         return False
     try:
         return (Path(path).read_text(encoding="utf-8").strip()
-                == (folder / f"v{count}.html").read_text(encoding="utf-8").strip())
+                == _store().load_exhibit_html(meta["id"], count).strip())
     except OSError:
         return False
 
 
 def _exhibit_title(exhibit_id: Any) -> str | None:
     """The exhibit's title from its saved metadata, or None if there's no such exhibit."""
-    folder = _exhibit_folder(exhibit_id)
-    meta = _load_json(folder / "meta.json") if folder else None
-    if not isinstance(meta, dict):
+    meta = _exhibit_meta(exhibit_id)
+    if meta is None:
         return None
     title = meta.get("title")
-    return title if isinstance(title, str) and title else folder.name
+    return title if isinstance(title, str) and title else meta["id"]
 
 
 
@@ -456,9 +462,8 @@ def _made_in(meta: dict[str, Any]) -> list[str]:
 
 
 def _describe_reference(ref: dict[str, Any]) -> str:
-    folder = _exhibit_folder(ref["code"])
-    meta = _load_json(folder / "meta.json") if folder else None
-    if not isinstance(meta, dict):
+    meta = _exhibit_meta(ref["code"])
+    if meta is None:
         named = f' ("{ref["name"]}")' if ref.get("name") else ""
         return (f"- #{ref['code']}{named}: no exhibit has this code any more (it may have been deleted). "
                 "Tell the user instead of guessing which exhibit they meant.")
@@ -471,12 +476,12 @@ def _describe_reference(ref: dict[str, Any]) -> str:
     if meta.get("summary"):
         lines.append(f"  Summary: {json.dumps(meta['summary'], ensure_ascii=False)}")
     for where in ref.get("where") or []:
-        lines.append(_where_line(folder, where, ref.get("version") or versions))
+        lines.append(_where_line(meta["id"], where, ref.get("version") or versions))
     sessions = _made_in(meta)
     if sessions:
         later = f" (later versions also in {', '.join(sessions[1:])})" if len(sessions) > 1 else ""
         lines.append(f"  Made in chat session {sessions[0]}{later}; exhibit read gives the path of its saved history.")
-    data = _load_json(folder / "data.json")
+    data = _store().load_exhibit_data(meta["id"])
     if data:
         text = json.dumps(data, ensure_ascii=False)
         if len(text) > _MAX_REF_DATA_CHARS:
@@ -485,12 +490,12 @@ def _describe_reference(ref: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _where_line(folder: Path, where: tuple[str, int], version: int) -> str:
+def _where_line(exhibit_id: str, where: tuple[str, int], version: int) -> str:
     """What is on the slide or page a reference points at, from the outline show and read keep with the version."""
     kind, n = where
     plural = "slides" if kind == "slide" else "pages"
     line = f"  The user pointed at {kind} {n} (as the {'Slides' if kind == 'slide' else 'Document'} view lays the exhibit out)"
-    kept = _load_json(folder / f"outline-v{version}.json")
+    kept = _store().load_exhibit_outline(exhibit_id, version)
     outline = kept.get("outline") if isinstance(kept, dict) else None
     entries = outline.get(plural) if isinstance(outline, dict) else None
     entry = next((e for e in entries if isinstance(e, dict) and e.get(kind) == n), None) if isinstance(entries, list) else None

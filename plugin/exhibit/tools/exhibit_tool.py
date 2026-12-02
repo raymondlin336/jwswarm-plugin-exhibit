@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html as html_lib
 import http.client
+import importlib.util
 import json
 import os
 import queue
@@ -41,22 +42,45 @@ except ImportError:  # older openjiuwen without progressive tool loading
 # An explicit value always wins, so declare it directly visible.
 _CARD_EXPOSURE: dict[str, Any] = {"exposure": ToolExposure.DIRECT} if ToolExposure is not None else {}
 
+_STORE_FILES = [Path(__file__).resolve().parent.parent / "store" / name for name in ("store.py", "store_local.py", "store_remote.py")]
+
+
+def _load_store():
+    """store.py, where every read and write of exhibit data happens (it picks the local or remote backend).
+    Loaded by path once per process, under a name tied to its contents, so the tool, the rail and the MCP
+    server share one copy, lock included. A plain import would give each its own copy: WorkSwarm loads plugin
+    files one by one and drops modules imported from the plugin folder afterwards (checked in WorkSwarm 0.2.9,
+    2026-12-02). The contents hash in the name makes an updated plugin load its new copy instead of reusing
+    the old one."""
+    name = "_exhibit_store_" + hashlib.sha256(b"".join(f.read_bytes() for f in _STORE_FILES)).hexdigest()[:12]
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, _STORE_FILES[0])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return module
+
+
+_store = _load_store()
+
 _MAX_HTML_BYTES = 2_000_000
-_MAX_DATA_BYTES = 1_000_000
+_MAX_DATA_BYTES = _store.MAX_DATA_BYTES
 _MAX_READ_CHARS = 100_000
 _MAX_TITLE_CHARS = 120
 _MAX_KEY_CHARS = 200
 _MAX_SUMMARY_CHARS = 160
 _MAX_TABS = 12
 _PROBE_TIMEOUT_SECONDS = 1.5
-_EXHIBIT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_EXHIBIT_ID_RE = _store.EXHIBIT_ID_RE
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def _build_id() -> str:
-    """Identifies this version of the code, so a server left running by an older version isn't reused."""
+    """Identifies this version of the code (the tool and its storage module), so a server left running by an
+    older version isn't reused."""
     try:
-        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+        return hashlib.sha256(Path(__file__).read_bytes() + b"".join(f.read_bytes() for f in _STORE_FILES)).hexdigest()[:12]
     except (NameError, OSError):
         return "unknown"
 
@@ -999,24 +1023,20 @@ async function renameExhibit(id, title) {
 """
 
 
-class _ToolFailure(Exception):
-    def __init__(self, error_code: str, error: str) -> None:
-        super().__init__(error)
-        self.error_code = error_code
-        self.error = error
+_ToolFailure = _store.ToolFailure
 
 
 # ---------------------------------------------------------------- storage
+# Exhibit data is read and written through store.py (_store); what's here is the rules around it.
 
-_store_lock = threading.RLock()
+_store_lock = _store.LOCK
+_load_meta = _store.load_meta
 
 
 def _home() -> Path:
+    """Where the plugin keeps its own local files (server.json, the library cache), and the local backend
+    its exhibits."""
     return Path(os.environ.get("EXHIBIT_HOME") or (Path.home() / ".exhibit"))
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -1033,19 +1053,8 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _exhibit_dir(exhibit_id: Any) -> Path:
-    if not isinstance(exhibit_id, str) or not _EXHIBIT_ID_RE.match(exhibit_id):
-        raise _ToolFailure("invalid_exhibit_id", "exhibit_id must be an id returned by the exhibit tool.")
-    return _home() / "exhibits" / exhibit_id
-
-
-def _load_meta(exhibit_id: Any) -> dict[str, Any]:
-    path = _exhibit_dir(exhibit_id) / "meta.json"
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise _ToolFailure("exhibit_not_found", f"No exhibit with id {exhibit_id}. To make a new exhibit, leave exhibit_id out; "
-                           "the tool creates the id. To find an existing one, use action list.") from None
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 _CODE_IN_TEXT_RE = re.compile(r"#([0-9a-f]{6})\b")
@@ -1067,32 +1076,21 @@ def _resolve_exhibit_id(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     text = value.strip()
-    if _EXHIBIT_ID_RE.match(text) and (_home() / "exhibits" / text / "meta.json").is_file():
+    if _store.exists(text):
         return text
     match = _BARE_CODE_RE.match(text) or _CODE_IN_TEXT_RE.search(text)
     if not match:
         return text
-    found = _folders_with_code(match.group(1))
-    return found[0].name if found else text
-
-
-def _folders_with_code(code: str) -> list[Path]:
-    """Exhibit folders whose id ends in this code, most recently changed first.
-
-    New codes are unique; more than one match only happens with exhibits made before 0.2.2.
-    """
-    root = _home() / "exhibits"
-    found = [f for f in root.glob(f"*-{code.lower()}") if (f / "meta.json").is_file()] if root.is_dir() else []
-    return sorted(found, key=lambda f: (f / "meta.json").stat().st_mtime, reverse=True)
+    found = _store.ids_with_code(match.group(1))
+    return found[0] if found else text
 
 
 def _new_exhibit_id(title: str) -> str:
     """A new id: the title as a slug plus a random six-character code that no other exhibit uses."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "exhibit"
-    root = _home() / "exhibits"
     while True:
         code = secrets.token_hex(3)
-        if not (root.is_dir() and any(root.glob(f"*-{code}"))):
+        if not _store.code_in_use(code):
             return f"{slug}-{code}"
 
 
@@ -1191,19 +1189,6 @@ def _session_fields(meta: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-# Presets are a contract: the exports (PDF, Markdown), the page layout and the page control rely on a
-# document's .sheet and Letter pages and a deck's 16:9 .slide sections. So an exhibit keeps its preset
-# (document, slides, charts or freeform) for good: every new version must be in the same format. Switching
-# formats isn't supported for now (see TODO.md); for another format, make a new exhibit.
-
-
-def _check_preset(meta: dict[str, Any] | None, html: str) -> str:
-    """The kind of page a new version is: 'freeform', or an old preset's kind when the page still carries
-    its tag (an exhibit made before 0.4.1, edited from its own page). Nothing is refused: there's no
-    format to keep any more, only the view the exhibit is shown in."""
-    return _page_kind(html) or "freeform"
-
-
 # The chart kit's types (exhibit.chart's spec.type).
 _CHART_TYPES = ("line", "area", "bar", "pie", "donut", "scatter", "histogram", "boxplot", "dot", "heatmap",
                 "calendar", "waterfall", "funnel", "treemap", "sunburst", "sankey", "radar", "candlestick")
@@ -1240,14 +1225,17 @@ def _set_view(exhibit_id: Any, view: Any) -> str:
         meta = _load_meta(exhibit_id)
         if meta.get("view") != view:
             meta["view"] = view
-            _atomic_write(_exhibit_dir(meta["id"]) / "meta.json", json.dumps(meta, indent=1))
+            _store.save_meta(meta)
     return view
 
 
-def _save_version(
+def _prepare_version(
     title: Any, html: Any, exhibit_id: Any = None, summary: Any = None, session_id: str | None = None,
     first_view: str | None = None,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[dict[str, Any], int, str]:
+    """A new version as it would be saved: the exhibit's record with the version added, its number and its
+    page. Nothing is written: show checks the page first (from memory, see _pending_pages), then saves it
+    with _commit_version."""
     if not isinstance(html, str) or not html.strip():
         raise _ToolFailure(
             "missing_html",
@@ -1263,7 +1251,7 @@ def _save_version(
     with _store_lock:
         if exhibit_id:
             meta = _load_meta(exhibit_id)
-            kind = _check_preset(meta, html)
+            kind = _page_kind(html) or "freeform"  # an old preset's kind if the page still has its tag
             if "view" not in meta:  # made before 0.4.1: open in its old format's view
                 meta["view"] = _view_for_kind(_exhibit_kind(meta))
             # The same page again (0.4.3): agents meaning to change an exhibit re-sent its unchanged file, up to 4
@@ -1273,8 +1261,7 @@ def _save_version(
             renamed = isinstance(title, str) and title.strip() and title.strip() != meta.get("title")
             if latest and not renamed:
                 try:
-                    same = (_exhibit_dir(meta["id"]) / f"v{latest}.html").read_text(encoding="utf-8") \
-                        == _wrap_document(html, meta["title"])
+                    same = _store.load_exhibit_html(meta["id"], latest) == _wrap_document(html, meta["title"])
                 except OSError:
                     same = False
                 if same:
@@ -1291,7 +1278,7 @@ def _save_version(
                 raise _ToolFailure(
                     "invalid_input", "A new exhibit needs a title. Add a short, specific title and send it again."
                 )
-            kind = _check_preset(None, html)
+            kind = _page_kind(html) or "freeform"
             title = _unique_title(title)
             meta = {"id": _new_exhibit_id(title), "title": title, "created": _now(), "versions": [],
                     "view": first_view if first_view in _VIEWS else "page"}
@@ -1302,45 +1289,47 @@ def _save_version(
         elif not meta.get("summary"):
             meta["summary"] = _derive_summary(html, meta["title"])
         version = len(meta["versions"]) + 1
-        folder = _exhibit_dir(meta["id"])
-        _atomic_write(folder / f"v{version}.html", _wrap_document(html, meta["title"]))
+        page = _wrap_document(html, meta["title"])
         meta["versions"].append(
             {"version": version, "created": _now(), "preset": kind,
              **({"session_id": session_id} if session_id else {})}
         )
         meta["updated"] = _now()
-        _atomic_write(folder / "meta.json", json.dumps(meta, indent=1))
-        return meta, version
+        return meta, version, page
 
 
-def _undo_version(exhibit_id: str, version: int, meta_before: bytes | None) -> None:
-    """Take a version back out after show refused it: the page file goes, and so does the whole exhibit
-    when this version created it; otherwise meta.json goes back to what it was (title included)."""
+def _commit_version(meta: dict[str, Any], version: int, page: str, new: bool,
+                    outline: tuple[bool, dict[str, Any] | None]) -> tuple[dict[str, Any], int]:
+    """Save a prepared version that passed the check: its page, the exhibit's record and, if it was laid
+    out, its outline, written together. Returns the record and the version's number: if another version
+    of the exhibit was saved while this one was checked, this one goes after it."""
     with _store_lock:
-        folder = _exhibit_dir(exhibit_id)
-        if meta_before is None:
-            shutil.rmtree(folder, ignore_errors=True)
-            return
-        for name in (f"v{version}.html", f"outline-v{version}.json"):  # the next version reuses the number
+        if new:
+            _store.save_new_exhibit(meta, page)
+        else:
+            saved = _load_meta(meta["id"])["versions"]
+            if len(saved) != version - 1:
+                version = len(saved) + 1
+                meta["versions"] = saved + [{**meta["versions"][-1], "version": version}]
+            _store.save_new_exhibit_html(meta["id"], version, page, meta["versions"][-1])
+            _store.save_meta(meta)
+        laid_out, layout = outline
+        if laid_out:
             try:
-                (folder / name).unlink()
-            except FileNotFoundError:
+                _store.save_new_exhibit_outline(meta["id"], version, {"build": _page_version(), "outline": layout})
+            except OSError:
                 pass
-        _atomic_write_bytes(folder / "meta.json", meta_before)
+    return meta, version
+
+
+# Pages show is checking before they are saved, by a one-off token: the render check and the layout load
+# them from the local server like saved versions (raw/<id>/<version>?pending=<token>), and it serves them
+# from here. A token per check, so two checks of the same exhibit at once each get their own page.
+_pending_pages: dict[str, str] = {}
 
 
 def _list_exhibits() -> list[dict[str, Any]]:
-    root = _home() / "exhibits"
-    exhibits = []
-    if root.is_dir():
-        for folder in root.iterdir():
-            try:
-                meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            exhibits.append(meta)
-    exhibits.sort(key=lambda m: m.get("created", ""), reverse=True)  # newest first
-    return exhibits
+    return _store.list_metas()  # newest first
 
 
 _MAX_EDITS = 50
@@ -1414,7 +1403,7 @@ def _exhibit_html(exhibit_id: str, version: int | None) -> tuple[str, int]:
     chosen = latest if version is None else version
     if not isinstance(chosen, int) or not 1 <= chosen <= latest:
         raise _ToolFailure("invalid_version", f"version must be between 1 and {latest}.")
-    return (_exhibit_dir(exhibit_id) / f"v{chosen}.html").read_text(encoding="utf-8"), chosen
+    return _store.load_exhibit_html(exhibit_id, chosen), chosen
 
 
 # Pages built from a preset carry <meta name="exhibit-preset" content="slides@2">; it says what kind
@@ -1434,28 +1423,21 @@ def _exhibit_kind(meta: dict[str, Any], version: int | None = None) -> str:
     if entry and entry.get("preset") in ("document", "slides", "charts", "freeform", "exhibit"):
         return "freeform" if entry["preset"] == "exhibit" else entry["preset"]
     try:
-        path = _exhibit_dir(meta["id"]) / f"v{version or len(meta.get('versions') or [])}.html"
-        stamp = path.stat().st_mtime
-        cached = _kind_cache.get(str(path))
+        cache_key = f"{_home()}|{meta['id']}|{number}"
+        stamp, head = _store.version_head(meta["id"], number, 32_768)
+        cached = _kind_cache.get(cache_key)
         if cached and cached[0] == stamp:
             return cached[1]
-        with open(path, "rb") as handle:
-            head = handle.read(32_768).decode("utf-8", "ignore")
     except (OSError, _ToolFailure):
         return "freeform"
-    found = _KIND_RE.search(head)
-    kind = found.group(1).lower() if found else "freeform"
-    _kind_cache[str(path)] = (stamp, kind)
+    kind = _page_kind(head) or "freeform"
+    _kind_cache[cache_key] = (stamp, kind)
     return kind
 
 
 def _read_data(exhibit_id: str) -> dict[str, Any]:
     _load_meta(exhibit_id)
-    path = _exhibit_dir(exhibit_id) / "data.json"
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
+    return _store.load_exhibit_data(exhibit_id)
 
 
 def _apply_data_op(exhibit_id: str, request: Any) -> dict[str, Any]:
@@ -1464,21 +1446,8 @@ def _apply_data_op(exhibit_id: str, request: Any) -> dict[str, Any]:
     op, key = request.get("op"), request.get("key")
     if op in ("set", "delete") and (not isinstance(key, str) or not key or len(key) > _MAX_KEY_CHARS):
         raise _ToolFailure("invalid_input", f"key must be a string of 1-{_MAX_KEY_CHARS} characters.")
-    with _store_lock:
-        data = _read_data(exhibit_id)
-        if op == "set":
-            data[key] = request.get("value")
-        elif op == "delete":
-            data.pop(key, None)
-        elif op == "clear":
-            data = {}
-        else:
-            raise _ToolFailure("invalid_input", "op must be set, delete or clear.")
-        text = json.dumps(data, ensure_ascii=False)
-        if len(text.encode("utf-8")) > _MAX_DATA_BYTES:
-            raise _ToolFailure("too_large", "Saved data for this exhibit would be over 1 MB.")
-        _atomic_write(_exhibit_dir(exhibit_id) / "data.json", text)
-        return data
+    _load_meta(exhibit_id)
+    return _store.save_new_data(exhibit_id, op, key, request.get("value"))
 
 
 def _rename_exhibit(exhibit_id: Any, title: Any) -> dict[str, Any]:
@@ -1487,19 +1456,19 @@ def _rename_exhibit(exhibit_id: Any, title: Any) -> dict[str, Any]:
     with _store_lock:
         meta = _load_meta(exhibit_id)
         meta["title"] = _unique_title(title, exclude_id=meta["id"])
-        _atomic_write(_exhibit_dir(exhibit_id) / "meta.json", json.dumps(meta, indent=1))
+        _store.save_meta(meta)
         return meta
 
 
 def _delete_exhibit(exhibit_id: str) -> None:
     _load_meta(exhibit_id)
     with _store_lock:
-        shutil.rmtree(_exhibit_dir(exhibit_id))
+        _store.delete_exhibit(exhibit_id)
         _close_tab(exhibit_id)
-        state = _load_ui()
+        state = _store.load_gallery()
         if exhibit_id in (state.get("pinned") or []):
             state["pinned"] = [i for i in state["pinned"] if i != exhibit_id]
-            _atomic_write(_ui_path(), json.dumps(state))
+            _store.save_gallery(state)
 
 
 # ------------------------------------------------------- summaries and text
@@ -1525,55 +1494,32 @@ def _derive_summary(html: str, title: str) -> str:
     return ""
 
 
-# ---------------------------------------------------------------- tabs
-# Open exhibits shown as tabs in the left rail. Stored on disk, not in the browser,
-# because the server's port (and so the page's origin) changes every session.
-
-
-def _tabs_path() -> Path:
-    return _home() / "tabs.json"
+# ---------------------------------------------------------------- gallery state
+# Pinned exhibits, the exhibits open as tabs in the left rail, and the collapsed panel (gallery.json). Stored
+# with the exhibits, not in the browser, because the server's port (and so the page's origin) changes every
+# session.
 
 
 def _load_tabs() -> list[str]:
-    try:
-        ids = json.loads(_tabs_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+    ids = _store.load_gallery().get("open")
     if not isinstance(ids, list):
         return []
-    valid = []
-    for item in ids:
-        if isinstance(item, str) and _EXHIBIT_ID_RE.match(item) and (_home() / "exhibits" / item / "meta.json").is_file():
-            valid.append(item)
-    return valid
-
-
-def _ui_path() -> Path:
-    return _home() / "ui.json"
-
-
-def _load_ui() -> dict[str, Any]:
-    try:
-        state = json.loads(_ui_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return state if isinstance(state, dict) else {}
+    return [item for item in ids if _store.exists(item)]
 
 
 def _set_panel_collapsed(collapsed: bool) -> None:
     with _store_lock:
-        state = _load_ui()
+        state = _store.load_gallery()
         state["panel_collapsed"] = bool(collapsed)
-        _atomic_write(_ui_path(), json.dumps(state))
+        _store.save_gallery(state)
 
 
 def _load_pins() -> list[str]:
     """Pinned exhibits, earliest pinned first."""
-    ids = _load_ui().get("pinned")
+    ids = _store.load_gallery().get("pinned")
     if not isinstance(ids, list):
         return []
-    return [i for i in ids if isinstance(i, str) and _EXHIBIT_ID_RE.match(i)
-            and (_home() / "exhibits" / i / "meta.json").is_file()]
+    return [i for i in ids if _store.exists(i)]
 
 
 def _set_pinned(exhibit_id: Any, pinned: bool) -> list[str]:
@@ -1582,12 +1528,12 @@ def _set_pinned(exhibit_id: Any, pinned: bool) -> list[str]:
     if pinned:
         _load_meta(exhibit_id)
     with _store_lock:
-        state = _load_ui()
+        state = _store.load_gallery()
         pins = [i for i in _load_pins() if i != exhibit_id]
         if pinned:
             pins.append(exhibit_id)  # newly pinned goes last: earliest pinned stays at the top
         state["pinned"] = pins
-        _atomic_write(_ui_path(), json.dumps(state))
+        _store.save_gallery(state)
         return pins
 
 
@@ -1596,14 +1542,18 @@ def _open_tab(exhibit_id: str) -> list[str]:
         tabs = _load_tabs()
         if exhibit_id not in tabs:
             tabs = (tabs + [exhibit_id])[-_MAX_TABS:]
-            _atomic_write(_tabs_path(), json.dumps(tabs))
+            state = _store.load_gallery()
+            state["open"] = tabs
+            _store.save_gallery(state)
         return tabs
 
 
 def _close_tab(exhibit_id: Any) -> list[str]:
     with _store_lock:
         tabs = [t for t in _load_tabs() if t != exhibit_id]
-        _atomic_write(_tabs_path(), json.dumps(tabs))
+        state = _store.load_gallery()
+        state["open"] = tabs
+        _store.save_gallery(state)
         return tabs
 
 
@@ -1741,7 +1691,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._viewer(parts[1], int(version) if version and version.isdigit() else None,
                              view if view in _VIEWS else None)
             elif len(parts) == 3 and parts[0] == "raw" and parts[2].isdigit():
-                page, _ = _exhibit_html(parts[1], int(parts[2]))
+                page = _pending_pages.get(query.get("pending", [""])[0])  # being checked by show, not saved yet
+                if page is None:
+                    page, _ = _exhibit_html(parts[1], int(parts[2]))
                 thumbnail = query.get("thumb", [""])[0] == "1"
                 check = query.get("check", [""])[0] == "1"  # show's render check (_render_check)
                 view = query.get("view", [""])[0]  # a freeform page in the viewer's Slides or Document view
@@ -1764,15 +1716,14 @@ class _Handler(BaseHTTPRequestHandler):
                 dark = query.get("dark", [""])[0] == "1"
                 try:
                     picture = _gallery_picture(parts[1], int(parts[2]), dark)
-                    data = picture.read_bytes() if picture else None
                 except (_ToolFailure, OSError):
-                    picture = data = None
-                if data is None:
+                    picture = None
+                if picture is None:
                     self._send(404, "Not found", "text/plain")  # the gallery shows a live preview instead
                 else:
                     # An out-of-date picture (it is being made again) isn't kept, so the next load shows the new one.
-                    current = picture.name == _picture_path(parts[1], int(parts[2]), dark).name and _picture_fresh(picture)
-                    self._send(200, data, "image/png", cache="private, max-age=60" if current else "no-store")
+                    current = _picture_fresh(parts[1], picture)
+                    self._send(200, picture["png"], "image/png", cache="private, max-age=60" if current else "no-store")
             elif len(parts) == 3 and parts[0] == "api" and parts[2] == "export":
                 if self._cross_site():
                     self._json(403, {"error": "Cross-site request refused."})
@@ -1931,7 +1882,7 @@ class _Handler(BaseHTTPRequestHandler):
         ).replace("</", "<\\/")
         # Opening an exhibit collapses the column, giving the exhibit the room (the rail's Exhibits button
         # brings it back); elsewhere it's shown or hidden as the user left it.
-        collapsed = " collapsed" if current not in (None, "new") or _load_ui().get("panel_collapsed") else ""
+        collapsed = " collapsed" if current not in (None, "new") or _store.load_gallery().get("panel_collapsed") else ""
         exhibits_on = " on" if current is None else ""
         new_on = " on" if current == "new" else ""
         return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -3627,9 +3578,9 @@ def _uses_diagram_kit(page: str) -> bool:
 
 
 def _diagram_look() -> str:
-    """'neo' (the default: neo look, ELK layout) or 'classic' (classic look, dagre layout). Hidden setting:
-    diagram_look in ui.json, or the EXHIBIT_DIAGRAM_LOOK environment variable (which wins)."""
-    look = os.environ.get("EXHIBIT_DIAGRAM_LOOK") or _load_ui().get("diagram_look")
+    """'neo' (neo look, ELK layout), fixed; the EXHIBIT_DIAGRAM_LOOK environment variable set to 'classic'
+    (classic look, dagre layout) is for trying the other look."""
+    look = os.environ.get("EXHIBIT_DIAGRAM_LOOK")
     return "classic" if look == "classic" else "neo"
 
 
@@ -4610,7 +4561,7 @@ def _standalone_bridge(exhibit_id: str) -> str:
     """window.exhibit working on a copy of the exhibit's saved data, for pages with no viewer around them:
     exported files, and show's render check (where saving through the viewer would fail and be reported
     as an error the agent then "fixes" on a working page; Kit round W8, 2026-11-12)."""
-    data = json.dumps(_read_data(exhibit_id), ensure_ascii=False)
+    data = json.dumps(_read_data(exhibit_id) if _store.exists(exhibit_id) else {}, ensure_ascii=False)
     data = data.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     return _STANDALONE_BRIDGE.replace("__DATA__", data)
 
@@ -5267,7 +5218,7 @@ def _export_pdf(exhibit_id: str, version: int | None, item: str | None = None,
 # diagrams that failed (with Mermaid's own message) or came out empty, script errors and console.error
 # messages (the chart kit and agents' own code report failures there), and the visible text, so the
 # agent can see what the user will see. One general check instead of a rule per diagram type or trap.
-# EXHIBIT_NO_RENDER_CHECK=1, or "render_check": false in ui.json, turns it off.
+# Always on; the EXHIBIT_NO_RENDER_CHECK=1 environment variable turns it off (the tests do, for speed).
 _CHECK_TIMEOUT = 30
 _CHECK_TEXT_LIMIT = 1500
 _CHECK_SCRIPT = "<script>" + r"""(() => {
@@ -5636,20 +5587,29 @@ def _outline(exhibit_id: str, version: int, kind: str, kept_any: bool = False) -
     The layout depends on the plugin build and the diagram look (_page_version), so show lays a new version
     out for them. read (kept_any) takes whatever was kept, from an earlier build too, and only lays out a
     version that has nothing kept; a layout that failed is kept as such, so read doesn't try it again."""
-    path = _exhibit_dir(exhibit_id) / f"outline-v{version}.json"
-    try:
-        kept = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(kept, dict) and "outline" in kept and (kept_any or kept.get("build") == _page_version()):
-            return kept["outline"] or None
-    except (OSError, ValueError):
-        pass
+    kept = _store.load_exhibit_outline(exhibit_id, version)
+    if isinstance(kept, dict) and "outline" in kept and (kept_any or kept.get("build") == _page_version()):
+        return kept["outline"] or None
+    laid_out, outline = _lay_out(exhibit_id, version, kind)
+    if laid_out:
+        try:
+            _store.save_new_exhibit_outline(exhibit_id, version, {"build": _page_version(), "outline": outline})
+        except OSError:
+            pass
+    return outline
+
+
+def _lay_out(exhibit_id: str, version: int, kind: str, pending: str = "") -> tuple[bool, dict[str, Any] | None]:
+    """Lay a version out in a headless browser (_outline): (whether it was laid out, the outline or None).
+    Not laid out when there's no browser or the render check is off."""
     views = _OUTLINE_VIEWS.get(kind, ())
     if not views or not _render_check_enabled() or _pdf_browser() is None:
-        return None
+        return False, None
     base = _ensure_server()
 
     def run(view: str) -> list | None:
-        found = _json_script(_headless_dom(f"{base}raw/{exhibit_id}/{version}?outline={view}", 8000, _OUTLINE_TIMEOUT),
+        found = _json_script(_headless_dom(f"{base}raw/{exhibit_id}/{version}?outline={view}&pending={pending}", 8000,
+                                           _OUTLINE_TIMEOUT),
                              "exhibit-outline")
         key = "slides" if view == "slides" else "pages"
         return found.get(key) if found and isinstance(found.get(key), list) else None
@@ -5657,11 +5617,7 @@ def _outline(exhibit_id: str, version: int, kind: str, kept_any: bool = False) -
     with ThreadPoolExecutor(max_workers=len(views)) as pool:
         laid = dict(zip(views, pool.map(run, views)))
     outline = {("slides" if v == "slides" else "pages"): laid[v] for v in views if laid[v] is not None}
-    try:
-        path.write_text(json.dumps({"build": _page_version(), "outline": outline or None}), encoding="utf-8")
-    except OSError:
-        pass
-    return outline or None
+    return True, outline or None
 
 
 # Gallery pictures (0.4.3): the gallery showed every exhibit as a live page in two frames (its card and its list
@@ -5674,31 +5630,17 @@ _PICTURE_TIMEOUT = 40
 _picture_slots = threading.Semaphore(4)  # pictures made at once (one browser each)
 
 
-def _picture_path(exhibit_id: str, version: int, dark: bool) -> Path:
-    key = hashlib.sha1(_page_version().encode()).hexdigest()[:8]
-    return _exhibit_dir(exhibit_id) / f"picture-v{version}-{'dark' if dark else 'light'}-{key}.png"
+def _picture_build() -> str:
+    """The build a picture is made by: a picture is made again when the build (or the diagram look) changes."""
+    return hashlib.sha1(_page_version().encode()).hexdigest()[:8]
 
 
-def _picture_fresh(path: Path) -> bool:
-    try:
-        made = path.stat().st_mtime
-    except OSError:
+def _picture_fresh(exhibit_id: str, picture: dict[str, Any] | None) -> bool:
+    """Whether a kept picture was made by this build after the exhibit's saved data last changed."""
+    if not picture or picture.get("build") != _picture_build():
         return False
-    try:
-        return (path.parent / "data.json").stat().st_mtime <= made
-    except OSError:
-        return True  # no saved data
-
-
-def _picture_kept(path: Path) -> Path | None:
-    """The newest picture kept for this version and colour scheme, whatever build or saved data it was made with."""
-    kept = []
-    for old in path.parent.glob(f"{path.name.rsplit('-', 1)[0]}-*.png"):
-        try:
-            kept.append((old.stat().st_mtime, old))
-        except OSError:
-            pass
-    return max(kept)[1] if kept else None
+    changed = _store.data_changed(exhibit_id)
+    return changed is None or changed <= picture["made"]
 
 
 _PICTURE_LOCK = threading.Lock()
@@ -5733,35 +5675,34 @@ def _picture_worker() -> None:
                 _picture_queued.discard(job)
 
 
-def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> Path | None:
+def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> dict[str, Any] | None:
     """The gallery's picture of a version (light or dark). One that is out of date (the saved data or the
     plugin build changed since) is returned as it is and made again in the background, so a gallery isn't
     blank after an update; with none kept, it is made now. None when it can't be made (no browser, or the
-    browser failed): the gallery then shows the live page."""
+    browser failed): the gallery then shows the live page. A picture is {"png", "build", "made"}."""
     meta = _load_meta(exhibit_id)
     exhibit_id = meta["id"]
     if not 1 <= version <= len(meta.get("versions") or []):
         return None
-    path = _picture_path(exhibit_id, version, dark)
-    if _picture_fresh(path):
-        return path
+    kept = _store.load_exhibit_thumbnail(exhibit_id, version, dark)
+    if _picture_fresh(exhibit_id, kept):
+        return kept
     if _pdf_browser() is None:
         return None
-    kept = _picture_kept(path)
     if kept is not None:
         _picture_later(exhibit_id, version, dark)
         return kept
     return _make_picture(exhibit_id, version, dark)
 
 
-def _make_picture(exhibit_id: str, version: int, dark: bool) -> Path | None:
-    path = _picture_path(exhibit_id, version, dark)
+def _make_picture(exhibit_id: str, version: int, dark: bool) -> dict[str, Any] | None:
     browser = _pdf_browser()
     if browser is None:
         return None
     with _picture_slots:
-        if _picture_fresh(path):  # made while this waited
-            return path
+        kept = _store.load_exhibit_thumbnail(exhibit_id, version, dark)
+        if _picture_fresh(exhibit_id, kept):  # made while this waited
+            return kept
         url = f"{_ensure_server()}raw/{exhibit_id}/{version}?snap=1&b={_page_version()}"
         with tempfile.TemporaryDirectory(prefix="exhibit-picture-", ignore_cleanup_errors=True) as work:
             shot = Path(work) / "picture.png"
@@ -5778,29 +5719,24 @@ def _make_picture(exhibit_id: str, version: int, dark: bool) -> Path | None:
         if not data.startswith(b"\x89PNG"):
             return None
         try:
-            _atomic_write_bytes(path, data)
+            _store.update_exhibit_thumbnail(exhibit_id, version, dark, _picture_build(), data)
         except OSError:
             return None
-        for old in path.parent.glob(f"picture-v{version}-{'dark' if dark else 'light'}-*.png"):
-            if old != path:  # after the new one is in place: an older one may be on show until then
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        return path
+        return _store.load_exhibit_thumbnail(exhibit_id, version, dark)
 
 
 def _render_check_enabled() -> bool:
-    return not os.environ.get("EXHIBIT_NO_RENDER_CHECK") and _load_ui().get("render_check", True) is not False
+    return not os.environ.get("EXHIBIT_NO_RENDER_CHECK")
 
 
-def _render_check(exhibit_id: str, version: int) -> dict | None:
+def _render_check(exhibit_id: str, version: int, pending: str = "") -> dict | None:
     """What the saved page does once drawn, from a headless browser: {"errors", "diagrams", "text"}.
     None when there's no browser, the check is off, or the browser didn't report back."""
     if _pdf_browser() is None or not _render_check_enabled():
         return None
     # 6 s: past the check script's last report at 4.5 s
-    return _json_script(_headless_dom(f"{_ensure_server()}raw/{exhibit_id}/{version}?check=1", 6000, _CHECK_TIMEOUT),
+    return _json_script(_headless_dom(f"{_ensure_server()}raw/{exhibit_id}/{version}?check=1&pending={pending}", 6000,
+                                      _CHECK_TIMEOUT),
                         "exhibit-check")
 
 
@@ -8086,15 +8022,10 @@ def _run(inputs: dict[str, Any], session_id: str | None = None) -> dict[str, Any
                 "write_file), or, to change an existing exhibit, exhibit_id with edits ([{old, new}]). All are listed "
                 "in this tool's parameters. Don't paste the HTML into the chat.",
             )
-        before = None
-        if inputs.get("exhibit_id"):
-            try:
-                before = (_exhibit_dir(inputs["exhibit_id"]) / "meta.json").read_bytes()
-            except OSError:
-                pass
+        existing = bool(inputs.get("exhibit_id"))
         picked = _FIRST_VIEW.get(session_id or "")
         first_view = picked[1] if picked and time.monotonic() - picked[0] < _FIRST_VIEW_TTL else None
-        meta, version = _save_version(
+        meta, version, saved_page = _prepare_version(
             inputs.get("title"),
             page,
             inputs.get("exhibit_id"),
@@ -8103,27 +8034,33 @@ def _run(inputs: dict[str, Any], session_id: str | None = None) -> dict[str, Any
             first_view,
         )
         kind = _exhibit_kind(meta)
-        # The render check runs before the page is opened: a page that breaks the page rules is taken
-        # back out (nothing is saved), and show fails with what to change.
-        # The slides and pages it makes are laid out at the same time (page awareness), for the result.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            laying_out = pool.submit(_outline, meta["id"], version, kind)
-            report = _render_check(meta["id"], version)
-            outline = laying_out.result()
+        # The render check runs before anything is saved, on the page served from memory: a page that breaks
+        # the page rules is never written, and show fails with what to change. The slides and pages it makes
+        # are laid out at the same time (page awareness), for the result, and saved with the version.
+        pending = secrets.token_urlsafe(12)
+        _pending_pages[pending] = saved_page
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                laying_out = pool.submit(_lay_out, meta["id"], version, kind, pending)
+                report = _render_check(meta["id"], version, pending)
+                laid = laying_out.result()
+        finally:
+            _pending_pages.pop(pending, None)
+        outline = laid[1]
         broken = _page_rules(report, kind) if report is not None else []
-        keys = _attempt_keys(inputs, meta["id"] if before is not None else None)
+        keys = _attempt_keys(inputs, meta["id"] if existing else None)
         if broken:
-            _undo_version(meta["id"], version, before)
             _remember_refused(keys, report)
             again = (f"Fix it: call show with exhibit_id {meta['id']} and edits ([{{old, new}}] on the latest "
                      "saved version: this call saved nothing, so include its changes too), or send the fixed whole "
-                     "page if most of it changes." if before is not None
+                     "page if most of it changes." if existing
                      else "Fix the page and call show again (no exhibit_id: this exhibit wasn't created).")
             raise _ToolFailure(
                 "page_rules",
                 "Nothing was saved or shown: the page breaks Exhibit's page rules.\n- " + "\n- ".join(broken)
                 + "\n" + again)
-        if before is None:
+        meta, version = _commit_version(meta, version, saved_page, not existing, laid)
+        if not existing:
             _FIRST_VIEW.pop(session_id or "", None)  # used: the next new exhibit gets its own pick
         _open_tab(meta["id"])
         url = f"{_ensure_server()}e/{meta['id']}"
