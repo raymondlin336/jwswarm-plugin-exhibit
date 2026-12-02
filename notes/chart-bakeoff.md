@@ -1,5 +1,7 @@
 # Chart library bake-off (0.3.0, phases 1 and 2)
 
+The `eval/chart_*.py` scripts named below were removed on 2026-12-02. To rerun them, check out commit 5368cdc, the last one with the storage layout they read.
+
 Goal: pick the library for the plugin's built-in chart kit (`exhibit.chart`) by seeing what deepseek-v4-flash actually produces with each one. The candidates are Chart.js (what the agent uses today), Apache ECharts and Vega-Lite.
 
 ## How to run it

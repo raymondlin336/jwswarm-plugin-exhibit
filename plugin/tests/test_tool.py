@@ -111,6 +111,22 @@ class ExhibitToolTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             backends["remote"].load_gallery()
 
+    def test_a_new_load_of_the_tool_serves_its_pending_pages(self):
+        # WorkSwarm loads the tool file afresh, and the new load reuses the server an earlier load started: show's
+        # render check and layout must still find the page they check there, or nothing is checked or laid out.
+        base = MOD._ensure_server()
+        spec = importlib.util.spec_from_file_location("exhibit_tool_reloaded", TOOL_FILE)
+        again = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(again)
+        self.assertEqual(again._ensure_server(), base)
+        again._pending_pages["t0ken"] = "<h1>Checked before saving</h1>"
+        try:
+            status, _, body = _http(f"{base}raw/new-exhibit-abc123/1?check=1&pending=t0ken")
+        finally:
+            again._pending_pages.pop("t0ken", None)
+        self.assertEqual(status, 200)
+        self.assertIn("Checked before saving", body)
+
     def test_gallery_pictures_are_made_once_and_kept(self):
         # 0.4.3: the gallery ran every exhibit as two live pages (266 for 133 exhibits): slow to load and scroll.
         # Each version is pictured once, light and dark, kept, and made again when its saved data changes.

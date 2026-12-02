@@ -1325,7 +1325,11 @@ def _commit_version(meta: dict[str, Any], version: int, page: str, new: bool,
 # Pages show is checking before they are saved, by a one-off token: the render check and the layout load
 # them from the local server like saved versions (raw/<id>/<version>?pending=<token>), and it serves them
 # from here. A token per check, so two checks of the same exhibit at once each get their own page.
-_pending_pages: dict[str, str] = {}
+# WorkSwarm loads this file afresh each time, and a load reuses the server an earlier load of the same build
+# started (_ensure_server), which serves from that load's list: so every load of a build shares one list,
+# kept in sys.modules under a fixed name, as the store module is (_load_store).
+_pending_pages: dict[str, str] = sys.modules.setdefault(
+    "_exhibit_pending_" + _BUILD, type(sys)("_exhibit_pending_" + _BUILD)).__dict__.setdefault("pages", {})
 
 
 def _list_exhibits() -> list[dict[str, Any]]:
